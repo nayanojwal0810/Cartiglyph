@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -37,8 +36,7 @@ SANDBOX_MONTHLY_QUERY_BYTES = 1 << 40
 MIB = 1024 * 1024
 MINIMUM_QUERY_BYTES = 10 * MIB
 VALIDATION_BATCH_SIZE = 50_000
-LOCK_DIRECTORY_NAME = ".extract_events.lock"
-LOCK_INITIALIZATION_GRACE_SECONDS = 30
+LOCK_FILE_NAME = ".extract_events.lock"
 
 PARQUET_SCHEMA = pa.schema(
     [
@@ -347,107 +345,51 @@ def verify_local_resources(output_dir: Path, total_rows: int, batch_size: int) -
     }
 
 
-def process_is_running(process_id: int) -> bool:
-    if process_id <= 0:
-        return False
-    if process_id == os.getpid():
-        return True
-    if sys.platform == "win32":
-        process_query_limited_information = 0x1000
-        kernel32 = ctypes.windll.kernel32
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        handle = kernel32.OpenProcess(
-            process_query_limited_information, False, process_id
-        )
-        if not handle:
-            return False
-        kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(process_id, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def recover_stale_lock(lock_directory: Path) -> str:
-    owner_path = lock_directory / "owner.json"
-    owner = None
-    try:
-        owner = json.loads(owner_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        pass
-
-    current_host = socket.gethostname()
-    if isinstance(owner, dict) and isinstance(owner.get("process_id"), int):
-        if owner.get("host") != current_host:
-            raise RuntimeError(
-                f"Output directory is locked by process {owner['process_id']} on another host."
-            )
-        if process_is_running(owner["process_id"]):
-            raise RuntimeError(
-                f"Output directory is locked by active process {owner['process_id']}."
-            )
-        reason = f"recovered lock from stopped process {owner['process_id']}"
-    else:
-        age_seconds = time.time() - lock_directory.stat().st_mtime
-        if age_seconds < LOCK_INITIALIZATION_GRACE_SECONDS:
-            raise RuntimeError("Output-directory lock is still being initialized.")
-        reason = "recovered an incomplete stale lock"
-
-    quarantine = lock_directory.with_name(
-        f"{lock_directory.name}.stale.{uuid.uuid4().hex}"
-    )
-    try:
-        os.replace(lock_directory, quarantine)
-    except FileNotFoundError:
-        return "lock disappeared during recovery"
-    shutil.rmtree(quarantine)
-    return reason
-
-
 @contextmanager
-def output_directory_lock(output_dir: Path) -> Iterator[str | None]:
+def output_directory_lock(output_dir: Path) -> Iterator[None]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    lock_directory = output_dir / LOCK_DIRECTORY_NAME
-    owner_path = lock_directory / "owner.json"
-    token = uuid.uuid4().hex
-    recovery_message = None
-
-    while True:
-        try:
-            lock_directory.mkdir()
-            break
-        except FileExistsError:
-            recovery_message = recover_stale_lock(lock_directory)
-
-    owner = {
-        "process_id": os.getpid(),
-        "host": socket.gethostname(),
-        "token": token,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-    }
+    lock_path = output_dir / LOCK_FILE_NAME
+    lock_handle = lock_path.open("a+b")
     try:
-        with owner_path.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(owner, handle, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        yield recovery_message
+        lock_handle.seek(0, os.SEEK_END)
+        if lock_handle.tell() == 0:
+            lock_handle.write(b"\0")
+            lock_handle.flush()
+            os.fsync(lock_handle.fileno())
+        for attempt in range(10):
+            lock_handle.seek(0)
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if attempt == 9:
+                    raise RuntimeError(
+                        "Output directory is locked by another process."
+                    ) from error
+                time.sleep(0.1)
+
+        yield
     finally:
         try:
-            current_owner = json.loads(owner_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            current_owner = None
-        if current_owner is not None and current_owner.get("token") != token:
-            raise RuntimeError("Output lock ownership changed; lock was not removed.")
-        try:
-            owner_path.unlink(missing_ok=True)
-            lock_directory.rmdir()
-        except OSError as error:
-            raise RuntimeError(f"Could not release output lock: {error}") from error
+            lock_handle.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_handle.close()
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
@@ -898,9 +840,7 @@ def run() -> dict[str, Any]:
     run_started = time.perf_counter()
     tracemalloc.start()
     try:
-        with output_directory_lock(args.output_dir) as recovered_lock:
-            if recovered_lock:
-                print(f"Lock recovery: {recovered_lock}")
+        with output_directory_lock(args.output_dir):
             return run_extraction(args, dates, run_started)
     finally:
         tracemalloc.stop()
