@@ -2,19 +2,21 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import tracemalloc
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote
 
 import google.auth
@@ -34,6 +36,9 @@ MANIFEST_VERSION = 1
 SANDBOX_MONTHLY_QUERY_BYTES = 1 << 40
 MIB = 1024 * 1024
 MINIMUM_QUERY_BYTES = 10 * MIB
+VALIDATION_BATCH_SIZE = 50_000
+LOCK_DIRECTORY_NAME = ".extract_events.lock"
+LOCK_INITIALIZATION_GRACE_SECONDS = 30
 
 PARQUET_SCHEMA = pa.schema(
     [
@@ -172,27 +177,14 @@ def build_query(source_date: date) -> str:
 
 def query_fingerprint() -> str:
     fingerprint_input = "\n".join(
-        [
-            QUERY_VERSION,
-            DATASET,
-            QUERY_TEMPLATE,
-            PARQUET_SCHEMA.to_string(),
-        ]
+        [QUERY_VERSION, DATASET, QUERY_TEMPLATE, PARQUET_SCHEMA.to_string()]
     )
     return hashlib.sha256(fingerprint_input.encode("utf-8")).hexdigest()
 
 
-def rounded_billed_bytes(processed_bytes: int) -> int:
-    rounded = ((processed_bytes + MIB - 1) // MIB) * MIB
-    return max(MINIMUM_QUERY_BYTES, rounded)
-
-
-def find_gcloud() -> Path | None:
-    for command in ("gcloud", "gcloud.cmd"):
-        found = shutil.which(command)
-        if found:
-            return Path(found)
-    if sys.platform == "win32":
+def billing_status_from_gcloud(project: str) -> bool:
+    gcloud_path = shutil.which("gcloud") or shutil.which("gcloud.cmd")
+    if gcloud_path is None and sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
             candidate = (
@@ -204,19 +196,15 @@ def find_gcloud() -> Path | None:
                 / "gcloud.cmd"
             )
             if candidate.is_file():
-                return candidate
-    return None
-
-
-def billing_status_from_gcloud(project: str) -> bool:
-    gcloud = find_gcloud()
-    if gcloud is None:
+                gcloud_path = str(candidate)
+    if gcloud_path is None:
         raise RuntimeError(
             "Cloud Billing API access failed and the gcloud executable was not found."
         )
+
     completed = subprocess.run(
         [
-            str(gcloud),
+            gcloud_path,
             "billing",
             "projects",
             "describe",
@@ -282,7 +270,6 @@ def monthly_query_usage(client: bigquery.Client) -> dict[str, int]:
         raise RuntimeError(
             f"Found {active_jobs} active query job(s); remaining free quota is not stable."
         )
-
     return {
         "query_jobs": query_jobs,
         "processed_bytes": processed_bytes,
@@ -291,38 +278,22 @@ def monthly_query_usage(client: bigquery.Client) -> dict[str, int]:
     }
 
 
-class MemoryStatus(ctypes.Structure):
-    _fields_ = [
-        ("length", ctypes.c_ulong),
-        ("memory_load", ctypes.c_ulong),
-        ("total_physical", ctypes.c_ulonglong),
-        ("available_physical", ctypes.c_ulonglong),
-        ("total_page_file", ctypes.c_ulonglong),
-        ("available_page_file", ctypes.c_ulonglong),
-        ("total_virtual", ctypes.c_ulonglong),
-        ("available_virtual", ctypes.c_ulonglong),
-        ("available_extended_virtual", ctypes.c_ulonglong),
-    ]
-
-
-class ProcessMemoryCounters(ctypes.Structure):
-    _fields_ = [
-        ("size", wintypes.DWORD),
-        ("page_fault_count", wintypes.DWORD),
-        ("peak_working_set_size", ctypes.c_size_t),
-        ("working_set_size", ctypes.c_size_t),
-        ("quota_peak_paged_pool_usage", ctypes.c_size_t),
-        ("quota_paged_pool_usage", ctypes.c_size_t),
-        ("quota_peak_non_paged_pool_usage", ctypes.c_size_t),
-        ("quota_non_paged_pool_usage", ctypes.c_size_t),
-        ("pagefile_usage", ctypes.c_size_t),
-        ("peak_pagefile_usage", ctypes.c_size_t),
-    ]
-
-
 def memory_status() -> tuple[int, int]:
     if sys.platform == "win32":
-        status = MemoryStatus()
+        class WindowsMemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("memory_load", ctypes.c_ulong),
+                ("total_physical", ctypes.c_ulonglong),
+                ("available_physical", ctypes.c_ulonglong),
+                ("total_page_file", ctypes.c_ulonglong),
+                ("available_page_file", ctypes.c_ulonglong),
+                ("total_virtual", ctypes.c_ulonglong),
+                ("available_virtual", ctypes.c_ulonglong),
+                ("available_extended_virtual", ctypes.c_ulonglong),
+            ]
+
+        status = WindowsMemoryStatus()
         status.length = ctypes.sizeof(status)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             raise OSError("Could not read Windows memory status.")
@@ -338,40 +309,7 @@ def memory_status() -> tuple[int, int]:
     raise OSError("This platform does not expose supported physical-memory counters.")
 
 
-def process_peak_rss() -> int | None:
-    if sys.platform != "win32":
-        return None
-    counters = ProcessMemoryCounters()
-    counters.size = ctypes.sizeof(counters)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    psapi = ctypes.WinDLL("psapi", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    psapi.GetProcessMemoryInfo.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(ProcessMemoryCounters),
-        wintypes.DWORD,
-    ]
-    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-    process = kernel32.GetCurrentProcess()
-    success = psapi.GetProcessMemoryInfo(
-        process, ctypes.byref(counters), counters.size
-    )
-    if not success:
-        return None
-    return int(counters.peak_working_set_size)
-
-
-def nearest_existing_path(path: Path) -> Path:
-    candidate = path.resolve()
-    while not candidate.exists():
-        parent = candidate.parent
-        if parent == candidate:
-            raise OSError(f"Could not find an existing parent for {path}.")
-        candidate = parent
-    return candidate
-
-
-def verify_local_resources(output_dir: Path, total_rows: int, batch_size: int) -> dict[str, int]:
+def verify_available_memory(batch_size: int) -> dict[str, int]:
     total_memory, available_memory = memory_status()
     minimum_memory = max(256 * MIB, batch_size * 4096)
     if available_memory < minimum_memory:
@@ -379,36 +317,147 @@ def verify_local_resources(output_dir: Path, total_rows: int, batch_size: int) -
             f"Only {available_memory} bytes of physical memory are available; "
             f"at least {minimum_memory} bytes are required for bounded extraction."
         )
+    return {
+        "total_memory_bytes": total_memory,
+        "available_memory_bytes": available_memory,
+        "minimum_memory_bytes": minimum_memory,
+    }
 
-    disk = shutil.disk_usage(nearest_existing_path(output_dir))
+
+def verify_local_resources(output_dir: Path, total_rows: int, batch_size: int) -> dict[str, int]:
+    resources = verify_available_memory(batch_size)
+    disk_path = output_dir.resolve()
+    while not disk_path.exists():
+        parent = disk_path.parent
+        if parent == disk_path:
+            raise OSError(f"Could not find an existing parent for {output_dir}.")
+        disk_path = parent
+
+    disk = shutil.disk_usage(disk_path)
     estimated_disk_required = max(256 * MIB, total_rows * 1024)
     if disk.free < estimated_disk_required:
         raise RuntimeError(
             f"Only {disk.free} disk bytes are free; conservative requirement is "
             f"{estimated_disk_required} bytes."
         )
-
     return {
-        "total_memory_bytes": total_memory,
-        "available_memory_bytes": available_memory,
-        "minimum_memory_bytes": minimum_memory,
+        **resources,
         "free_disk_bytes": disk.free,
         "estimated_disk_required_bytes": estimated_disk_required,
     }
 
 
-def empty_manifest() -> dict[str, Any]:
-    return {
-        "manifest_version": MANIFEST_VERSION,
-        "dataset": DATASET,
-        "location": LOCATION,
-        "days": {},
+def process_is_running(process_id: int) -> bool:
+    if process_id <= 0:
+        return False
+    if process_id == os.getpid():
+        return True
+    if sys.platform == "win32":
+        process_query_limited_information = 0x1000
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(
+            process_query_limited_information, False, process_id
+        )
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def recover_stale_lock(lock_directory: Path) -> str:
+    owner_path = lock_directory / "owner.json"
+    owner = None
+    try:
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    current_host = socket.gethostname()
+    if isinstance(owner, dict) and isinstance(owner.get("process_id"), int):
+        if owner.get("host") != current_host:
+            raise RuntimeError(
+                f"Output directory is locked by process {owner['process_id']} on another host."
+            )
+        if process_is_running(owner["process_id"]):
+            raise RuntimeError(
+                f"Output directory is locked by active process {owner['process_id']}."
+            )
+        reason = f"recovered lock from stopped process {owner['process_id']}"
+    else:
+        age_seconds = time.time() - lock_directory.stat().st_mtime
+        if age_seconds < LOCK_INITIALIZATION_GRACE_SECONDS:
+            raise RuntimeError("Output-directory lock is still being initialized.")
+        reason = "recovered an incomplete stale lock"
+
+    quarantine = lock_directory.with_name(
+        f"{lock_directory.name}.stale.{uuid.uuid4().hex}"
+    )
+    try:
+        os.replace(lock_directory, quarantine)
+    except FileNotFoundError:
+        return "lock disappeared during recovery"
+    shutil.rmtree(quarantine)
+    return reason
+
+
+@contextmanager
+def output_directory_lock(output_dir: Path) -> Iterator[str | None]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_directory = output_dir / LOCK_DIRECTORY_NAME
+    owner_path = lock_directory / "owner.json"
+    token = uuid.uuid4().hex
+    recovery_message = None
+
+    while True:
+        try:
+            lock_directory.mkdir()
+            break
+        except FileExistsError:
+            recovery_message = recover_stale_lock(lock_directory)
+
+    owner = {
+        "process_id": os.getpid(),
+        "host": socket.gethostname(),
+        "token": token,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    try:
+        with owner_path.open("x", encoding="utf-8", newline="\n") as handle:
+            json.dump(owner, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        yield recovery_message
+    finally:
+        try:
+            current_owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            current_owner = None
+        if current_owner is not None and current_owner.get("token") != token:
+            raise RuntimeError("Output lock ownership changed; lock was not removed.")
+        try:
+            owner_path.unlink(missing_ok=True)
+            lock_directory.rmdir()
+        except OSError as error:
+            raise RuntimeError(f"Could not release output lock: {error}") from error
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return empty_manifest()
+        return {
+            "manifest_version": MANIFEST_VERSION,
+            "dataset": DATASET,
+            "location": LOCATION,
+            "days": {},
+        }
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -433,8 +482,7 @@ def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary_path, path)
     finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        temporary_path.unlink(missing_ok=True)
 
 
 def file_checksum(path: Path) -> str:
@@ -470,14 +518,19 @@ def validate_parquet(
 
         event_counts: Counter[str] = Counter()
         readable_rows = 0
-        for batch in parquet_file.iter_batches(
-            batch_size=50_000,
-            columns=["source_day", "event_name"],
-        ):
-            source_days = batch.column(0).to_pylist()
+        for batch in parquet_file.iter_batches(batch_size=VALIDATION_BATCH_SIZE):
+            if not batch.schema.equals(PARQUET_SCHEMA, check_metadata=False):
+                return False, "Parquet batch schema is inconsistent", None
+            batch.validate(full=True)
+            for field, column in zip(PARQUET_SCHEMA, batch.columns):
+                if not field.nullable and column.null_count:
+                    return False, f"Non-null column {field.name} contains null values", None
+
+            source_days = batch.column(PARQUET_SCHEMA.get_field_index("source_day")).to_pylist()
             if any(value != expected_source_day for value in source_days):
                 return False, "Parquet contains an incorrect source_day value", None
-            event_counts.update(event_name_key(value) for value in batch.column(1).to_pylist())
+            event_names = batch.column(PARQUET_SCHEMA.get_field_index("event_name")).to_pylist()
+            event_counts.update(event_name_key(value) for value in event_names)
             readable_rows += batch.num_rows
 
         if readable_rows != expected_rows:
@@ -497,8 +550,7 @@ def validate_parquet(
 
 def cleanup_stale_temporary_files(raw_dir: Path, suffix: str) -> int:
     removed = 0
-    pattern = f".events_{suffix}.parquet.*.tmp"
-    for path in raw_dir.glob(pattern):
+    for path in raw_dir.glob(f".events_{suffix}.parquet.*.tmp"):
         path.unlink()
         removed += 1
     return removed
@@ -513,29 +565,27 @@ def completed_day_is_valid(
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if not entry:
         return False, "manifest entry is missing", None
-    if entry.get("completion_status") != "complete":
-        return False, "manifest entry is not complete", None
-    if entry.get("source_date") != source_date.isoformat():
-        return False, "manifest source date differs", None
-    if entry.get("source_row_count") != source_rows:
-        return False, "source metadata row count changed", None
-    if entry.get("extracted_row_count") != source_rows:
-        return False, "manifest extracted row count differs", None
-    if entry.get("query_fingerprint") != fingerprint:
-        return False, "query fingerprint changed", None
-    if entry.get("schema_version") != SCHEMA_VERSION:
-        return False, "schema version changed", None
-    checksum = entry.get("file_checksum")
-    if not isinstance(checksum, str):
+    expected_values = {
+        "completion_status": "complete",
+        "source_date": source_date.isoformat(),
+        "source_row_count": source_rows,
+        "extracted_row_count": source_rows,
+        "query_fingerprint": fingerprint,
+        "schema_version": SCHEMA_VERSION,
+    }
+    for key, expected_value in expected_values.items():
+        if entry.get(key) != expected_value:
+            return False, f"manifest {key} differs", None
+    if not isinstance(entry.get("file_checksum"), str):
         return False, "manifest checksum is missing", None
 
     valid, reason, validation = validate_parquet(
         final_path,
         expected_rows=source_rows,
         expected_source_day=source_date.strftime("%Y%m%d"),
-        expected_checksum=checksum,
+        expected_checksum=entry["file_checksum"],
     )
-    if not valid:
+    if not valid or validation is None:
         return False, reason, None
     if validation["event_type_counts"] != entry.get("event_type_counts"):
         return False, "Parquet event counts differ from the manifest", None
@@ -563,14 +613,70 @@ def dry_run_plan(client: bigquery.Client, metadata: dict[str, Any]) -> dict[str,
         **metadata,
         "query": query,
         "dry_run_bytes": processed_bytes,
-        "maximum_bytes_billed": rounded_billed_bytes(processed_bytes),
+        "maximum_bytes_billed": max(
+            MINIMUM_QUERY_BYTES,
+            ((processed_bytes + MIB - 1) // MIB) * MIB,
+        ),
     }
 
 
-def query_row_to_columns(rows: list[Any]) -> dict[str, list[Any]]:
+def write_query_results(
+    result: Any,
+    temporary_path: Path,
+    source_rows: int,
+    batch_size: int,
+) -> dict[str, Any]:
+    extracted_rows = 0
+    local_event_counts: Counter[str] = Counter()
+    source_event_counts: dict[str, int] = {}
+    source_purchase_count: int | None = None
+
+    with pq.ParquetWriter(
+        temporary_path,
+        PARQUET_SCHEMA,
+        compression="zstd",
+        use_dictionary=True,
+        write_statistics=True,
+    ) as writer:
+        for page in result.pages:
+            rows = list(page)
+            if not rows:
+                continue
+
+            for row in rows:
+                event_key = event_name_key(row["event_name"])
+                local_event_counts[event_key] += 1
+                source_count = int(row["source_event_type_count"])
+                previous_count = source_event_counts.setdefault(event_key, source_count)
+                if previous_count != source_count:
+                    raise RuntimeError("Inconsistent source event-type window count.")
+                purchase_count = int(row["source_purchase_count"])
+                if source_purchase_count is None:
+                    source_purchase_count = purchase_count
+                elif source_purchase_count != purchase_count:
+                    raise RuntimeError("Inconsistent source purchase window count.")
+
+            columns = {
+                field.name: [row[field.name] for row in rows]
+                for field in PARQUET_SCHEMA
+            }
+            table = pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA)
+            writer.write_table(table, row_group_size=batch_size)
+            extracted_rows += table.num_rows
+
+    source_purchase_count = source_purchase_count or 0
+    if extracted_rows != source_rows:
+        raise RuntimeError(
+            f"Extracted {extracted_rows} rows but source metadata reports {source_rows}."
+        )
+    if dict(local_event_counts) != source_event_counts:
+        raise RuntimeError("Extracted event-type counts do not match source-side counts.")
+    if local_event_counts.get("purchase", 0) != source_purchase_count:
+        raise RuntimeError("Extracted purchase count does not match the source-side count.")
     return {
-        field.name: [row[field.name] for row in rows]
-        for field in PARQUET_SCHEMA
+        "row_count": extracted_rows,
+        "event_type_counts": dict(sorted(source_event_counts.items())),
+        "purchase_count": source_purchase_count,
     }
 
 
@@ -591,6 +697,7 @@ def execute_day(
     started = time.perf_counter()
     job = None
 
+    day_memory = verify_available_memory(batch_size)
     entry = {
         "source_date": source_date.isoformat(),
         "source_row_count": source_rows,
@@ -602,6 +709,7 @@ def execute_day(
         "schema_version": SCHEMA_VERSION,
         "file_checksum": None,
         "completion_status": "incomplete",
+        "available_memory_before_bytes": day_memory["available_memory_bytes"],
     }
     manifest["days"][suffix] = entry
     write_manifest(manifest_path, manifest)
@@ -620,64 +728,18 @@ def execute_day(
         )
         job = client.query(plan["query"], job_config=configuration, location=LOCATION)
         result = job.result(page_size=batch_size)
-
-        extracted_rows = 0
-        local_event_counts: Counter[str] = Counter()
-        source_event_counts: dict[str, int] = {}
-        source_purchase_count: int | None = None
-
-        with pq.ParquetWriter(
-            temporary_path,
-            PARQUET_SCHEMA,
-            compression="zstd",
-            use_dictionary=True,
-            write_statistics=True,
-        ) as writer:
-            for page in result.pages:
-                rows = list(page)
-                if not rows:
-                    continue
-
-                for row in rows:
-                    event_key = event_name_key(row["event_name"])
-                    source_count = int(row["source_event_type_count"])
-                    previous_count = source_event_counts.setdefault(event_key, source_count)
-                    if previous_count != source_count:
-                        raise RuntimeError("Inconsistent source event-type window count.")
-                    purchase_count = int(row["source_purchase_count"])
-                    if source_purchase_count is None:
-                        source_purchase_count = purchase_count
-                    elif source_purchase_count != purchase_count:
-                        raise RuntimeError("Inconsistent source purchase window count.")
-
-                table = pa.Table.from_pydict(query_row_to_columns(rows), schema=PARQUET_SCHEMA)
-                writer.write_table(table, row_group_size=batch_size)
-                local_event_counts.update(
-                    event_name_key(value) for value in table.column("event_name").to_pylist()
-                )
-                extracted_rows += table.num_rows
-
-        if source_purchase_count is None:
-            source_purchase_count = 0
-        if extracted_rows != source_rows:
-            raise RuntimeError(
-                f"Extracted {extracted_rows} rows but source metadata reports {source_rows}."
-            )
-        if dict(local_event_counts) != source_event_counts:
-            raise RuntimeError("Extracted event-type counts do not match source-side counts.")
-        if local_event_counts.get("purchase", 0) != source_purchase_count:
-            raise RuntimeError("Extracted purchase count does not match the source-side count.")
+        extracted = write_query_results(result, temporary_path, source_rows, batch_size)
 
         valid, reason, validation = validate_parquet(
             temporary_path,
             expected_rows=source_rows,
             expected_source_day=suffix,
         )
-        if not valid:
+        if not valid or validation is None:
             raise RuntimeError(reason)
-        if validation["event_type_counts"] != dict(sorted(source_event_counts.items())):
+        if validation["event_type_counts"] != extracted["event_type_counts"]:
             raise RuntimeError("Written Parquet event counts do not match source-side counts.")
-        if validation["purchase_count"] != source_purchase_count:
+        if validation["purchase_count"] != extracted["purchase_count"]:
             raise RuntimeError("Written Parquet purchase count does not match source-side count.")
 
         os.replace(temporary_path, final_path)
@@ -698,24 +760,18 @@ def execute_day(
         )
         manifest["days"][suffix] = entry
         write_manifest(manifest_path, manifest)
-
         return {
             "source_date": source_date.isoformat(),
             "status": "extracted",
             "source_row_count": source_rows,
             "extracted_row_count": validation["row_count"],
-            "event_type_counts": validation["event_type_counts"],
-            "purchase_count": validation["purchase_count"],
             "processed_bytes": entry["processed_bytes"],
             "billed_bytes": entry["billed_bytes"],
             "file_size_bytes": entry["file_size_bytes"],
-            "file_checksum": entry["file_checksum"],
             "elapsed_seconds": entry["elapsed_seconds"],
-            "query_executed": True,
         }
     except Exception as error:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        temporary_path.unlink(missing_ok=True)
         entry.update(
             {
                 "processed_bytes": int(job.total_bytes_processed or 0) if job else 0,
@@ -729,38 +785,11 @@ def execute_day(
         raise
 
 
-def skipped_result(
-    source_date: date,
-    source_rows: int,
-    entry: dict[str, Any],
-    validation: dict[str, Any],
-    removed_temporary_files: int,
+def run_extraction(
+    args: argparse.Namespace,
+    dates: list[date],
+    run_started: float,
 ) -> dict[str, Any]:
-    return {
-        "source_date": source_date.isoformat(),
-        "status": "skipped",
-        "source_row_count": source_rows,
-        "extracted_row_count": validation["row_count"],
-        "event_type_counts": validation["event_type_counts"],
-        "purchase_count": validation["purchase_count"],
-        "processed_bytes": 0,
-        "billed_bytes": 0,
-        "original_processed_bytes": entry.get("processed_bytes", 0),
-        "original_billed_bytes": entry.get("billed_bytes", 0),
-        "file_size_bytes": validation["file_size_bytes"],
-        "file_checksum": validation["checksum"],
-        "query_executed": False,
-        "stale_temporary_files_removed": removed_temporary_files,
-    }
-
-
-def run() -> dict[str, Any]:
-    args = parse_args()
-    if not 100 <= args.batch_size <= 100_000:
-        raise ValueError("--batch-size must be between 100 and 100000.")
-
-    dates = selected_dates(args)
-    run_started = time.perf_counter()
     credentials, default_project = google.auth.default(
         scopes=["https://www.googleapis.com/auth/cloud-platform"]
     )
@@ -784,34 +813,36 @@ def run() -> dict[str, Any]:
     manifest = load_manifest(manifest_path)
     fingerprint = query_fingerprint()
 
-    results: list[dict[str, Any]] = []
+    results = []
     pending_metadata = []
     for item in metadata:
         suffix = item["suffix"]
-        removed = cleanup_stale_temporary_files(raw_dir, suffix)
-        final_path = raw_dir / f"events_{suffix}.parquet"
+        removed_temporary_files = cleanup_stale_temporary_files(raw_dir, suffix)
         entry = manifest["days"].get(suffix)
         valid, reason, validation = completed_day_is_valid(
             entry,
-            final_path,
+            raw_dir / f"events_{suffix}.parquet",
             item["source_date"],
             item["row_count"],
             fingerprint,
         )
-        if valid:
+        if valid and validation is not None:
             results.append(
-                skipped_result(
-                    item["source_date"],
-                    item["row_count"],
-                    entry,
-                    validation,
-                    removed,
-                )
+                {
+                    "source_date": item["source_date"].isoformat(),
+                    "status": "skipped",
+                    "source_row_count": item["row_count"],
+                    "extracted_row_count": validation["row_count"],
+                    "processed_bytes": 0,
+                    "billed_bytes": 0,
+                    "file_size_bytes": validation["file_size_bytes"],
+                    "elapsed_seconds": 0,
+                    "stale_temporary_files_removed": removed_temporary_files,
+                }
             )
-            print(f"{item['source_date']}: valid completed file; skipped")
         else:
-            pending_metadata.append(item)
             print(f"{item['source_date']}: extraction required ({reason})")
+            pending_metadata.append(item)
 
     plans = [dry_run_plan(client, item) for item in pending_metadata]
     planned_billed_bytes = sum(plan["maximum_bytes_billed"] for plan in plans)
@@ -841,29 +872,63 @@ def run() -> dict[str, Any]:
     results.sort(key=lambda item: item["source_date"])
     usage_after = monthly_query_usage(client)
     total_memory_after, available_memory_after = memory_status()
-    disk_after = shutil.disk_usage(nearest_existing_path(args.output_dir))
-    summary = {
+    _, python_peak_memory = tracemalloc.get_traced_memory()
+    return {
         "project": args.project,
-        "dataset": DATASET,
-        "location": LOCATION,
         "adc_default_project_matches": default_project == args.project,
-        "schema_version": SCHEMA_VERSION,
-        "query_version": QUERY_VERSION,
-        "query_fingerprint": fingerprint,
-        "selected_dates": [value.isoformat() for value in dates],
         "source_row_count": total_source_rows,
-        "planned_billed_bytes": planned_billed_bytes,
         "usage_before": usage_before,
         "usage_after": usage_after,
         "resources_before": resources_before,
-        "available_memory_after_bytes": available_memory_after,
         "total_memory_after_bytes": total_memory_after,
-        "free_disk_after_bytes": disk_after.free,
-        "process_peak_rss_bytes": process_peak_rss(),
+        "available_memory_after_bytes": available_memory_after,
+        "python_peak_memory_bytes": python_peak_memory,
+        "free_disk_after_bytes": shutil.disk_usage(args.output_dir).free,
         "run_elapsed_seconds": round(time.perf_counter() - run_started, 3),
         "days": results,
     }
-    return summary
+
+
+def run() -> dict[str, Any]:
+    args = parse_args()
+    if not 100 <= args.batch_size <= 100_000:
+        raise ValueError("--batch-size must be between 100 and 100000.")
+
+    dates = selected_dates(args)
+    run_started = time.perf_counter()
+    tracemalloc.start()
+    try:
+        with output_directory_lock(args.output_dir) as recovered_lock:
+            if recovered_lock:
+                print(f"Lock recovery: {recovered_lock}")
+            return run_extraction(args, dates, run_started)
+    finally:
+        tracemalloc.stop()
+
+
+def print_summary(summary: dict[str, Any]) -> None:
+    for day in summary["days"]:
+        print(
+            f"{day['source_date']}: {day['status']}; "
+            f"source_rows={day['source_row_count']}; "
+            f"extracted_rows={day['extracted_row_count']}; "
+            f"processed_bytes={day['processed_bytes']}; "
+            f"billed_bytes={day['billed_bytes']}; "
+            f"file_size_bytes={day['file_size_bytes']}; "
+            f"elapsed_seconds={day['elapsed_seconds']}"
+        )
+    processed_bytes = sum(day["processed_bytes"] for day in summary["days"])
+    billed_bytes = sum(day["billed_bytes"] for day in summary["days"])
+    print(
+        f"Run complete: days={len(summary['days'])}; "
+        f"source_rows={summary['source_row_count']}; "
+        f"processed_bytes={processed_bytes}; billed_bytes={billed_bytes}; "
+        f"runtime_seconds={summary['run_elapsed_seconds']}; "
+        f"available_memory_before_bytes="
+        f"{summary['resources_before']['available_memory_bytes']}; "
+        f"available_memory_after_bytes={summary['available_memory_after_bytes']}; "
+        f"python_peak_memory_bytes={summary['python_peak_memory_bytes']}"
+    )
 
 
 def main() -> None:
@@ -875,8 +940,7 @@ def main() -> None:
     except Exception as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise SystemExit(1)
-    print("EXTRACTION_SUMMARY")
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print_summary(summary)
 
 
 if __name__ == "__main__":
