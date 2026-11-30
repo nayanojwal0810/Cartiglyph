@@ -11,6 +11,7 @@ import pytest
 
 from pipeline.build_dataset import (
     load_and_verify_inputs,
+    reconcile_aggregates,
     reconcile_event_quality,
     reconcile_journeys,
     reconcile_sessions,
@@ -31,6 +32,7 @@ SQL_DIR = Path(__file__).resolve().parents[1] / "pipeline" / "sql"
 NORMALIZE_SQL_PATH = SQL_DIR / "normalize_events.sql"
 SESSIONS_SQL_PATH = SQL_DIR / "build_sessions.sql"
 JOURNEYS_SQL_PATH = SQL_DIR / "build_journeys.sql"
+AGGREGATES_SQL_PATH = SQL_DIR / "build_aggregates.sql"
 
 
 def run_sql_pipeline(
@@ -38,6 +40,7 @@ def run_sql_pipeline(
     tmp_path: Path,
     include_sessions: bool = False,
     include_journeys: bool = False,
+    include_aggregates: bool = False,
 ) -> duckdb.DuckDBPyConnection:
     parquet_path = tmp_path / "synthetic_events.parquet"
     columns = {field.name: [row[field.name] for row in rows] for field in PARQUET_SCHEMA}
@@ -48,10 +51,12 @@ def run_sql_pipeline(
         f"CREATE TEMP VIEW raw_events AS SELECT * FROM read_parquet('{sql_quote_path(parquet_path)}')"
     )
     connection.execute(NORMALIZE_SQL_PATH.read_text(encoding="utf-8"))
-    if include_sessions or include_journeys:
+    if include_sessions or include_journeys or include_aggregates:
         connection.execute(SESSIONS_SQL_PATH.read_text(encoding="utf-8"))
-    if include_journeys:
+    if include_journeys or include_aggregates:
         connection.execute(JOURNEYS_SQL_PATH.read_text(encoding="utf-8"))
+    if include_aggregates:
+        connection.execute(AGGREGATES_SQL_PATH.read_text(encoding="utf-8"))
     return connection
 
 
@@ -647,6 +652,52 @@ def test_input_version_db_path_safety_and_failed_build_protection(tmp_path: Path
     )
     assert first["journeys"]["stats"]["ordered_purchase"] == 1
     assert second["journeys"]["stats"] == first["journeys"]["stats"]
+    assert second["aggregates"]["stats"] == first["aggregates"]["stats"]
+
+    metrics_file = data_dir / "session_metrics.parquet"
+    quality_file = data_dir / "data_quality.parquet"
+    assert metrics_file.is_file() and quality_file.is_file()
+
+    con_readback = duckdb.connect(":memory:")
+    try:
+        con_readback.execute(f"ATTACH '{sql_quote_path(db_path)}' AS db (READ_ONLY)")
+        assert (
+            con_readback.execute(
+                f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{sql_quote_path(metrics_file)}') EXCEPT ALL SELECT * FROM db.session_metrics)"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con_readback.execute(
+                f"SELECT COUNT(*) FROM (SELECT * FROM db.session_metrics EXCEPT ALL SELECT * FROM read_parquet('{sql_quote_path(metrics_file)}'))"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con_readback.execute(
+                f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{sql_quote_path(quality_file)}') EXCEPT ALL SELECT * FROM db.event_quality_daily)"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        con_readback.close()
+
+    prior_metrics_bytes = metrics_file.read_bytes()
+    prior_quality_bytes = quality_file.read_bytes()
+
+    # Failure right before publication must preserve all three prior validated outputs.
+    with pytest.raises(RuntimeError, match="Simulated validation failure"):
+        run_build(
+            data_dir=data_dir,
+            db_path=db_path,
+            sql_dir=SQL_DIR,
+            memory_limit_mib=128,
+            threads=1,
+            dates=[day],
+            fail_before_publish=True,
+        )
+    assert metrics_file.read_bytes() == prior_metrics_bytes
+    assert quality_file.read_bytes() == prior_quality_bytes
 
     # Reject mismatched schema_version or query_fingerprint.
     write_synthetic_day_package(data_dir, day, rows, schema_version="999")
@@ -678,5 +729,149 @@ def test_input_version_db_path_safety_and_failed_build_protection(tmp_path: Path
         assert con.execute("SELECT COUNT(*), SUM(ordered_purchase::INT) FROM session_journeys").fetchone() == (1, 1)
     finally:
         con.close()
+    assert metrics_file.read_bytes() == prior_metrics_bytes
+    assert quality_file.read_bytes() == prior_quality_bytes
     assert not list(data_dir.glob("*.tmp"))
     assert not list(data_dir.glob(".duckdb_tmp_*"))
+
+
+def test_duplicate_journey_key_rejected(tmp_path: Path) -> None:
+    rows = [
+        base_row(source_day="20201101", event_timestamp=100, event_name="view_item", user_pseudo_id="u1", session_id=10),
+        base_row(source_day="20201101", event_timestamp=200, event_name="view_item", user_pseudo_id="u2", session_id=20),
+    ]
+    con = run_sql_pipeline(rows, tmp_path, include_journeys=True)
+    try:
+        reconcile_journeys(con)
+        con.execute("INSERT INTO session_journeys SELECT * FROM session_journeys WHERE user_pseudo_id = 'u1'")
+        with pytest.raises(RuntimeError, match="duplicate composite keys"):
+            reconcile_journeys(con)
+    finally:
+        con.close()
+
+
+def test_analytical_aggregation_and_combined_filters(tmp_path: Path) -> None:
+    rows = [
+        # Group A (2020-11-01, mobile, United States, Organic, New): 2 sessions sharing key
+        # Session 1: cross-day (day 1 -> day 2), boundary, ordered purchase + repeated purchase (2 events), missing start
+        base_row(
+            source_day="20201101", event_timestamp=100, event_name="view_item",
+            user_pseudo_id="m_us_1", session_id=1, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201101", event_timestamp=110, event_name="add_to_cart",
+            user_pseudo_id="m_us_1", session_id=1, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201102", event_timestamp=120, event_name="begin_checkout",
+            user_pseudo_id="m_us_1", session_id=1, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201102", event_timestamp=130, event_name="purchase",
+            user_pseudo_id="m_us_1", session_id=1, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201102", event_timestamp=140, event_name="purchase",
+            user_pseudo_id="m_us_1", session_id=1, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        # Session 2 in Group A: view_item + purchase outside ordered path + device conflict (valid ts 200 mobile vs ts 210 desktop)
+        base_row(
+            source_day="20201101", event_timestamp=200, event_name="session_start",
+            user_pseudo_id="m_us_2", session_id=2, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201101", event_timestamp=210, event_name="view_item",
+            user_pseudo_id="m_us_2", session_id=2, session_number=1,
+            device="desktop", country="United States", medium="organic",
+        ),
+        base_row(
+            source_day="20201101", event_timestamp=220, event_name="purchase",
+            user_pseudo_id="m_us_2", session_id=2, session_number=1,
+            device="mobile", country="United States", medium="organic",
+        ),
+        # Group B (2020-11-02, desktop, Unknown, Unknown, Returning): zero converted sessions, untimed
+        base_row(
+            source_day="20201102", event_timestamp=None, event_name="page_view",
+            user_pseudo_id="d_unk_1", session_id=3, session_number=2,
+            device="desktop", country="(not set)", medium="<Other>",
+        ),
+        # Group C (2020-11-02, desktop, United States, Direct, New): zero converted, boundary day 2, valid ts
+        base_row(
+            source_day="20201102", event_timestamp=300, event_name="session_start",
+            user_pseudo_id="d_us_1", session_id=4, session_number=1,
+            device="desktop", country="United States", medium="(none)",
+        ),
+    ]
+
+    con = run_sql_pipeline(rows, tmp_path, include_aggregates=True)
+    try:
+        reconcile_sessions(con)
+        reconcile_journeys(con)
+        agg_report = reconcile_aggregates(con, [date(2020, 11, 1), date(2020, 11, 2)])
+
+        agg_rows = con.execute("SELECT * FROM session_metrics ORDER BY 1, 2, 3, 4, 5").fetchall()
+        cols = [desc[0] for desc in con.description]
+        by_key = {}
+        for row in agg_rows:
+            rec = dict(zip(cols, row))
+            by_key[(rec["session_day"], rec["device"], rec["country"], rec["medium"], rec["customer_type"])] = rec
+
+        assert len(by_key) == 3
+        grp_a = by_key[(date(2020, 11, 1), "mobile", "United States", "Organic", "New")]
+        assert grp_a["sessions"] == 2
+        assert grp_a["converted_sessions"] == 2
+        assert grp_a["viewed_sessions"] == 2
+        assert grp_a["cart_sessions"] == 1
+        assert grp_a["checkout_sessions"] == 1
+        assert grp_a["ordered_purchase_sessions"] == 1
+        assert grp_a["event_count"] == 8
+        assert grp_a["purchase_event_count"] == 3
+        assert grp_a["boundary_sessions"] == 2
+        assert grp_a["cross_day_sessions"] == 1
+        assert grp_a["missing_start_sessions"] == 1
+        assert grp_a["device_conflict_sessions"] == 1
+
+        grp_b = by_key[(date(2020, 11, 2), "desktop", "Unknown", "Unknown", "Returning")]
+        assert grp_b["sessions"] == 1 and grp_b["converted_sessions"] == 0
+        assert grp_b["untimed_sessions"] == 1 and grp_b["invalid_timestamp_sessions"] == 1
+
+        grp_c = by_key[(date(2020, 11, 2), "desktop", "United States", "Direct", "New")]
+        assert grp_c["sessions"] == 1 and grp_c["converted_sessions"] == 0
+
+        # Combined filter check against sessions + session_journeys
+        assert agg_report["combined_checks"][0] == {
+            "filter": "mobile_new",
+            "sessions": 2,
+            "converted_sessions": 2,
+            "viewed_sessions": 2,
+            "cart_sessions": 1,
+            "checkout_sessions": 1,
+            "ordered_purchase_sessions": 1,
+            "event_count": 8,
+        }
+
+        # Misallocate 1 missing_start_sessions from Group A (1->0) to Group C (0->1) so all row invariants and totals stay valid.
+        con.execute(
+            """
+            UPDATE session_metrics
+            SET missing_start_sessions = missing_start_sessions - 1
+            WHERE session_day = DATE '2020-11-01' AND device = 'mobile'
+            """
+        )
+        con.execute(
+            """
+            UPDATE session_metrics
+            SET missing_start_sessions = missing_start_sessions + 1
+            WHERE session_day = DATE '2020-11-02' AND country = 'United States'
+            """
+        )
+        with pytest.raises(RuntimeError, match="EXCEPT ALL"):
+            reconcile_aggregates(con, [date(2020, 11, 1), date(2020, 11, 2)])
+    finally:
+        con.close()

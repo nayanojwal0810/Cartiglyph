@@ -490,7 +490,30 @@ def _rate_pct(numerator: int, denominator: int) -> float | None:
 
 
 def reconcile_journeys(connection: duckdb.DuckDBPyConnection) -> dict[str, Any]:
-    # 1. Verify 1:1 session key coverage, stage flags, monotonicity, and subset constraints.
+    # 1. Explicitly verify unique, non-null journey keys and 1:1 coverage with sessions.
+    journey_rows, journey_distinct, journey_nulls, session_rows = [
+        int(v)
+        for v in connection.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM session_journeys)::BIGINT,
+                (SELECT COUNT(DISTINCT (user_pseudo_id, session_id)) FROM session_journeys)::BIGINT,
+                (SELECT COUNT(*) FROM session_journeys WHERE user_pseudo_id IS NULL OR session_id IS NULL)::BIGINT,
+                (SELECT COUNT(*) FROM sessions)::BIGINT
+            """
+        ).fetchone()
+    ]
+    if journey_nulls != 0:
+        raise RuntimeError("session_journeys contains NULL composite session keys.")
+    if journey_rows != journey_distinct:
+        raise RuntimeError(
+            f"session_journeys contains duplicate composite keys: rows={journey_rows}, distinct={journey_distinct}."
+        )
+    if journey_rows != session_rows:
+        raise RuntimeError(
+            f"session_journeys row count ({journey_rows}) does not match sessions ({session_rows})."
+        )
+
     summary_row = connection.execute(
         """
         SELECT
@@ -694,6 +717,335 @@ def reconcile_journeys(connection: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     }
 
 
+def reconcile_aggregates(
+    connection: duckdb.DuckDBPyConnection,
+    expected_dates_sorted: list[date],
+) -> dict[str, Any]:
+    min_date, max_date = expected_dates_sorted[0], expected_dates_sorted[-1]
+    quality_cols = (
+        "boundary_sessions",
+        "cross_day_sessions",
+        "missing_start_sessions",
+        "device_conflict_sessions",
+        "country_conflict_sessions",
+        "medium_conflict_sessions",
+        "session_number_conflict_sessions",
+        "invalid_session_number_sessions",
+        "invalid_timestamp_sessions",
+        "untimed_sessions",
+    )
+    count_cols = (
+        "sessions",
+        "converted_sessions",
+        "viewed_sessions",
+        "cart_sessions",
+        "checkout_sessions",
+        "ordered_purchase_sessions",
+        "event_count",
+        "purchase_event_count",
+        *quality_cols,
+    )
+    neg_expr = " OR ".join(f"{col} < 0" for col in count_cols)
+    qual_bound_expr = " OR ".join(f"{col} < 0 OR {col} > sessions" for col in quality_cols)
+    sum_exprs = ",\n            ".join(f"COALESCE(SUM({col}), 0)::BIGINT AS {col}" for col in count_cols)
+
+    summary_row = connection.execute(
+        f"""
+        SELECT
+            COUNT(*)::BIGINT AS record_count,
+            COUNT(DISTINCT (session_day, device, country, medium, customer_type))::BIGINT AS distinct_keys,
+            COUNT(*) FILTER (
+                WHERE session_day IS NULL OR device IS NULL OR country IS NULL OR medium IS NULL OR customer_type IS NULL
+            )::BIGINT AS null_dimensions,
+            COUNT(*) FILTER (WHERE sessions <= 0)::BIGINT AS non_positive_sessions,
+            COUNT(*) FILTER (WHERE session_day < ? OR session_day > ?)::BIGINT AS invalid_dates,
+            COUNT(*) FILTER (WHERE {neg_expr})::BIGINT AS negative_counts,
+            COUNT(*) FILTER (
+                WHERE sessions < viewed_sessions
+                   OR viewed_sessions < cart_sessions
+                   OR cart_sessions < checkout_sessions
+                   OR checkout_sessions < ordered_purchase_sessions
+            )::BIGINT AS funnel_invariant_violations,
+            COUNT(*) FILTER (
+                WHERE converted_sessions > sessions
+                   OR ordered_purchase_sessions > converted_sessions
+                   OR purchase_event_count < converted_sessions
+                   OR event_count < sessions
+            )::BIGINT AS count_invariant_violations,
+            COUNT(*) FILTER (WHERE {qual_bound_expr})::BIGINT AS quality_bound_violations,
+            COUNT(DISTINCT session_day)::BIGINT AS distinct_dates,
+            COUNT(DISTINCT device)::BIGINT AS distinct_devices,
+            COUNT(DISTINCT country)::BIGINT AS distinct_countries,
+            COUNT(DISTINCT medium)::BIGINT AS distinct_mediums,
+            COUNT(DISTINCT customer_type)::BIGINT AS distinct_customer_types,
+            {sum_exprs}
+        FROM session_metrics
+        """,
+        [min_date, max_date],
+    ).fetchone()
+    cols = [desc[0] for desc in connection.description]
+    stats = {k: int(v) for k, v in zip(cols, summary_row)}
+
+    if stats["null_dimensions"] != 0 or stats["record_count"] != stats["distinct_keys"]:
+        raise RuntimeError("session_metrics contains NULL or duplicate joint dimension keys.")
+    if stats["non_positive_sessions"] != 0 or stats["invalid_dates"] != 0 or stats["negative_counts"] != 0:
+        raise RuntimeError("session_metrics contains non-positive sessions, invalid dates, or negative counts.")
+    if (
+        stats["funnel_invariant_violations"] != 0
+        or stats["count_invariant_violations"] != 0
+        or stats["quality_bound_violations"] != 0
+    ):
+        raise RuntimeError("session_metrics violates analytical or session-quality invariants.")
+
+    observed_days = [r[0] for r in connection.execute("SELECT DISTINCT session_day FROM session_metrics ORDER BY 1").fetchall()]
+    if set(observed_days) - set(expected_dates_sorted):
+        raise RuntimeError("session_metrics contains unexpected session_day values.")
+
+    # Reconcile all 18 summed metrics directly against sessions + session_journeys.
+    expected_row = connection.execute(
+        """
+        SELECT
+            COUNT(*)::BIGINT,
+            COUNT(*) FILTER (WHERE s.converted)::BIGINT,
+            COUNT(*) FILTER (WHERE j.viewed)::BIGINT,
+            COUNT(*) FILTER (WHERE j.cart)::BIGINT,
+            COUNT(*) FILTER (WHERE j.checkout)::BIGINT,
+            COUNT(*) FILTER (WHERE j.ordered_purchase)::BIGINT,
+            COALESCE(SUM(s.event_count), 0)::BIGINT,
+            COALESCE(SUM(s.purchase_count), 0)::BIGINT,
+            COUNT(*) FILTER (WHERE s.is_boundary_session)::BIGINT,
+            COUNT(*) FILTER (WHERE s.is_cross_day)::BIGINT,
+            COUNT(*) FILTER (WHERE s.is_missing_start)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_device_conflict)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_country_conflict)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_medium_conflict)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_session_number_conflict)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_invalid_session_number)::BIGINT,
+            COUNT(*) FILTER (WHERE s.has_invalid_timestamp)::BIGINT,
+            COUNT(*) FILTER (WHERE s.is_untimed_session)::BIGINT
+        FROM sessions AS s
+        INNER JOIN session_journeys AS j
+            ON s.user_pseudo_id = j.user_pseudo_id
+           AND s.session_id = j.session_id
+        """
+    ).fetchone()
+    expected_totals = {col: int(val) for col, val in zip(count_cols, expected_row)}
+    for col in count_cols:
+        if stats[col] != expected_totals[col]:
+            raise RuntimeError(f"Aggregate total mismatch for {col}: {stats[col]} != {expected_totals[col]}")
+
+    # Exact joint five-dimension EXCEPT ALL verification in both directions.
+    direct_query = """
+        SELECT
+            s.session_day,
+            s.device,
+            s.country,
+            s.medium,
+            s.customer_type,
+            COUNT(*)::BIGINT AS sessions,
+            COUNT(*) FILTER (WHERE s.converted)::BIGINT AS converted_sessions,
+            COUNT(*) FILTER (WHERE j.viewed)::BIGINT AS viewed_sessions,
+            COUNT(*) FILTER (WHERE j.cart)::BIGINT AS cart_sessions,
+            COUNT(*) FILTER (WHERE j.checkout)::BIGINT AS checkout_sessions,
+            COUNT(*) FILTER (WHERE j.ordered_purchase)::BIGINT AS ordered_purchase_sessions,
+            SUM(s.event_count)::BIGINT AS event_count,
+            SUM(s.purchase_count)::BIGINT AS purchase_event_count,
+            COUNT(*) FILTER (WHERE s.is_boundary_session)::BIGINT AS boundary_sessions,
+            COUNT(*) FILTER (WHERE s.is_cross_day)::BIGINT AS cross_day_sessions,
+            COUNT(*) FILTER (WHERE s.is_missing_start)::BIGINT AS missing_start_sessions,
+            COUNT(*) FILTER (WHERE s.has_device_conflict)::BIGINT AS device_conflict_sessions,
+            COUNT(*) FILTER (WHERE s.has_country_conflict)::BIGINT AS country_conflict_sessions,
+            COUNT(*) FILTER (WHERE s.has_medium_conflict)::BIGINT AS medium_conflict_sessions,
+            COUNT(*) FILTER (WHERE s.has_session_number_conflict)::BIGINT AS session_number_conflict_sessions,
+            COUNT(*) FILTER (WHERE s.has_invalid_session_number)::BIGINT AS invalid_session_number_sessions,
+            COUNT(*) FILTER (WHERE s.has_invalid_timestamp)::BIGINT AS invalid_timestamp_sessions,
+            COUNT(*) FILTER (WHERE s.is_untimed_session)::BIGINT AS untimed_sessions
+        FROM sessions AS s
+        INNER JOIN session_journeys AS j
+            ON s.user_pseudo_id = j.user_pseudo_id
+           AND s.session_id = j.session_id
+        GROUP BY s.session_day, s.device, s.country, s.medium, s.customer_type
+    """
+    agg_minus_direct = int(
+        connection.execute(f"SELECT COUNT(*) FROM (SELECT * FROM session_metrics EXCEPT ALL ({direct_query}))").fetchone()[0]
+    )
+    direct_minus_agg = int(
+        connection.execute(f"SELECT COUNT(*) FROM (({direct_query}) EXCEPT ALL SELECT * FROM session_metrics)").fetchone()[0]
+    )
+    if agg_minus_direct != 0 or direct_minus_agg != 0:
+        raise RuntimeError(
+            f"Joint aggregate EXCEPT ALL mismatch: agg_minus_direct={agg_minus_direct}, direct_minus_agg={direct_minus_agg}"
+        )
+
+    # Verify single-dimension rollups and representative combined filters.
+    for dim in ("session_day", "device", "country", "medium", "customer_type"):
+        dim_diff = int(
+            connection.execute(
+                f"""
+                WITH m AS (
+                    SELECT {dim} AS k, SUM(sessions)::BIGINT AS s_cnt, SUM(converted_sessions)::BIGINT AS c_cnt,
+                           SUM(ordered_purchase_sessions)::BIGINT AS o_cnt, SUM(boundary_sessions)::BIGINT AS b_cnt
+                    FROM session_metrics GROUP BY 1
+                ),
+                d AS (
+                    SELECT s.{dim} AS k, COUNT(*)::BIGINT AS s_cnt, COUNT(*) FILTER (WHERE s.converted)::BIGINT AS c_cnt,
+                           COUNT(*) FILTER (WHERE j.ordered_purchase)::BIGINT AS o_cnt,
+                           COUNT(*) FILTER (WHERE s.is_boundary_session)::BIGINT AS b_cnt
+                    FROM sessions AS s
+                    INNER JOIN session_journeys AS j USING (user_pseudo_id, session_id)
+                    GROUP BY 1
+                )
+                SELECT COUNT(*) FROM m FULL OUTER JOIN d USING (k)
+                WHERE m.s_cnt IS DISTINCT FROM d.s_cnt
+                   OR m.c_cnt IS DISTINCT FROM d.c_cnt
+                   OR m.o_cnt IS DISTINCT FROM d.o_cnt
+                   OR m.b_cnt IS DISTINCT FROM d.b_cnt
+                """
+            ).fetchone()[0]
+        )
+        if dim_diff != 0:
+            raise RuntimeError(f"Dimension rollup mismatch for {dim}: {dim_diff} differing groups.")
+
+    combined_checks: list[dict[str, Any]] = []
+    for label, metric_where, detail_where in (
+        (
+            "mobile_new",
+            "device = 'mobile' AND customer_type = 'New'",
+            "s.device = 'mobile' AND s.customer_type = 'New'",
+        ),
+        (
+            "desktop_us_organic",
+            "device = 'desktop' AND country = 'United States' AND medium = 'Organic'",
+            "s.device = 'desktop' AND s.country = 'United States' AND s.medium = 'Organic'",
+        ),
+        (
+            "unknown_country_or_medium",
+            "country = 'Unknown' OR medium = 'Unknown'",
+            "s.country = 'Unknown' OR s.medium = 'Unknown'",
+        ),
+    ):
+        m_vals = connection.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(sessions), 0)::BIGINT,
+                COALESCE(SUM(converted_sessions), 0)::BIGINT,
+                COALESCE(SUM(viewed_sessions), 0)::BIGINT,
+                COALESCE(SUM(cart_sessions), 0)::BIGINT,
+                COALESCE(SUM(checkout_sessions), 0)::BIGINT,
+                COALESCE(SUM(ordered_purchase_sessions), 0)::BIGINT,
+                COALESCE(SUM(event_count), 0)::BIGINT
+            FROM session_metrics
+            WHERE {metric_where}
+            """
+        ).fetchone()
+        d_vals = connection.execute(
+            f"""
+            SELECT
+                COUNT(*)::BIGINT,
+                COUNT(*) FILTER (WHERE s.converted)::BIGINT,
+                COUNT(*) FILTER (WHERE j.viewed)::BIGINT,
+                COUNT(*) FILTER (WHERE j.cart)::BIGINT,
+                COUNT(*) FILTER (WHERE j.checkout)::BIGINT,
+                COUNT(*) FILTER (WHERE j.ordered_purchase)::BIGINT,
+                COALESCE(SUM(s.event_count), 0)::BIGINT
+            FROM sessions AS s
+            INNER JOIN session_journeys AS j USING (user_pseudo_id, session_id)
+            WHERE {detail_where}
+            """
+        ).fetchone()
+        if m_vals != d_vals:
+            raise RuntimeError(f"Combined-filter mismatch for {label}: {m_vals} != {d_vals}")
+        combined_checks.append(
+            {
+                "filter": label,
+                "sessions": int(m_vals[0]),
+                "converted_sessions": int(m_vals[1]),
+                "viewed_sessions": int(m_vals[2]),
+                "cart_sessions": int(m_vals[3]),
+                "checkout_sessions": int(m_vals[4]),
+                "ordered_purchase_sessions": int(m_vals[5]),
+                "event_count": int(m_vals[6]),
+            }
+        )
+
+    return {
+        "stats": stats,
+        "combined_checks": combined_checks,
+    }
+
+
+def export_and_verify_parquet(
+    connection: duckdb.DuckDBPyConnection,
+    table_name: str,
+    order_by_sql: str,
+    key_expr_sql: str,
+    temp_parquet_path: Path,
+    expected_rows: int | None = None,
+) -> dict[str, Any]:
+    path_sql = sql_quote_path(temp_parquet_path)
+    connection.execute(
+        f"COPY (SELECT * FROM {table_name} ORDER BY {order_by_sql}) TO '{path_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+
+    table_schema = [(r[0], r[1]) for r in connection.execute(f"DESCRIBE {table_name}").fetchall()]
+    parquet_schema = [(r[0], r[1]) for r in connection.execute(f"DESCRIBE SELECT * FROM read_parquet('{path_sql}')").fetchall()]
+    if parquet_schema != table_schema:
+        raise RuntimeError(f"Exported Parquet schema mismatch for {table_name}: {parquet_schema} != {table_schema}")
+
+    row_count, distinct_keys = [
+        int(v)
+        for v in connection.execute(
+            f"SELECT COUNT(*)::BIGINT, COUNT(DISTINCT {key_expr_sql})::BIGINT FROM read_parquet('{path_sql}')"
+        ).fetchone()
+    ]
+    if row_count != distinct_keys:
+        raise RuntimeError(f"Exported Parquet {table_name} has duplicate keys: rows={row_count}, distinct={distinct_keys}")
+    if expected_rows is not None and row_count != expected_rows:
+        raise RuntimeError(f"Exported Parquet {table_name} expected {expected_rows} rows, got {row_count}")
+
+    diff_a = int(
+        connection.execute(
+            f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{path_sql}') EXCEPT ALL SELECT * FROM {table_name})"
+        ).fetchone()[0]
+    )
+    diff_b = int(
+        connection.execute(
+            f"SELECT COUNT(*) FROM (SELECT * FROM {table_name} EXCEPT ALL SELECT * FROM read_parquet('{path_sql}'))"
+        ).fetchone()[0]
+    )
+    if diff_a != 0 or diff_b != 0:
+        raise RuntimeError(f"Exported Parquet {table_name} EXCEPT ALL mismatch: {diff_a}, {diff_b}")
+
+    return {
+        "row_count": row_count,
+        "file_size_bytes": temp_parquet_path.stat().st_size,
+        "schema": table_schema,
+    }
+
+
+def _publish_staged_outputs(staged_pairs: list[tuple[Path, Path]]) -> None:
+    backups: list[tuple[Path, Path]] = []
+    replaced: list[Path] = []
+    try:
+        for temp_path, final_path in staged_pairs:
+            if final_path.exists():
+                backup_path = final_path.with_name(f".{final_path.name}.bak.{uuid.uuid4().hex}")
+                os.replace(final_path, backup_path)
+                backups.append((backup_path, final_path))
+            os.replace(temp_path, final_path)
+            replaced.append(final_path)
+    except Exception:
+        for final_path in replaced:
+            final_path.unlink(missing_ok=True)
+        for backup_path, final_path in backups:
+            if backup_path.exists():
+                os.replace(backup_path, final_path)
+        raise
+    else:
+        for backup_path, _ in backups:
+            backup_path.unlink(missing_ok=True)
+
+
 def run_build(
     data_dir: Path,
     db_path: Path,
@@ -701,26 +1053,34 @@ def run_build(
     memory_limit_mib: int | None,
     threads: int,
     dates: list[date] | None = None,
+    fail_before_publish: bool = False,
 ) -> dict[str, Any]:
     if threads < 1:
         raise ValueError("--threads must be at least 1.")
 
     resolved_data = data_dir.resolve()
     resolved_db = validate_db_path(resolved_data, db_path)
+    metrics_parquet_path = resolved_data / "session_metrics.parquet"
+    quality_parquet_path = resolved_data / "data_quality.parquet"
 
     started = time.perf_counter()
     tracemalloc.start()
-    temp_db_path = resolved_db.with_name(f".{resolved_db.name}.{uuid.uuid4().hex}.tmp")
-    spill_dir = resolved_data / f".duckdb_tmp_{uuid.uuid4().hex}"
+    run_token = uuid.uuid4().hex
+    temp_db_path = resolved_db.with_name(f".{resolved_db.name}.{run_token}.tmp")
+    temp_metrics_path = metrics_parquet_path.with_name(f".{metrics_parquet_path.name}.{run_token}.tmp")
+    temp_quality_path = quality_parquet_path.with_name(f".{quality_parquet_path.name}.{run_token}.tmp")
+    spill_dir = resolved_data / f".duckdb_tmp_{run_token}"
 
     try:
         with output_directory_lock(resolved_data):
             resources_before = verify_local_resources(resolved_data, memory_limit_mib)
             inputs = load_and_verify_inputs(resolved_data, dates=dates)
+            expected_dates_sorted = sorted(inputs["expected_by_date"])
 
             normalize_sql = (sql_dir / "normalize_events.sql").read_text(encoding="utf-8")
             sessions_sql = (sql_dir / "build_sessions.sql").read_text(encoding="utf-8")
             journeys_sql = (sql_dir / "build_journeys.sql").read_text(encoding="utf-8")
+            aggregates_sql = (sql_dir / "build_aggregates.sql").read_text(encoding="utf-8")
 
             raw_glob = sql_quote_path(resolved_data / "raw" / "events_*.parquet")
             spill_dir.mkdir(parents=True, exist_ok=True)
@@ -743,16 +1103,46 @@ def run_build(
                 sessions_summary = reconcile_sessions(connection)
                 connection.execute(journeys_sql)
                 journeys_summary = reconcile_journeys(connection)
+                connection.execute(aggregates_sql)
+                aggregates_summary = reconcile_aggregates(connection, expected_dates_sorted)
+                metrics_export = export_and_verify_parquet(
+                    connection,
+                    table_name="session_metrics",
+                    order_by_sql="session_day, device, country, medium, customer_type",
+                    key_expr_sql="(session_day, device, country, medium, customer_type)",
+                    temp_parquet_path=temp_metrics_path,
+                )
+                quality_export = export_and_verify_parquet(
+                    connection,
+                    table_name="event_quality_daily",
+                    order_by_sql="source_day",
+                    key_expr_sql="source_day",
+                    temp_parquet_path=temp_quality_path,
+                    expected_rows=len(expected_dates_sorted),
+                )
             finally:
                 connection.close()
 
-            os.replace(temp_db_path, resolved_db)
+            if fail_before_publish:
+                raise RuntimeError("Simulated validation failure before output publication.")
+
+            _publish_staged_outputs(
+                [
+                    (temp_db_path, resolved_db),
+                    (temp_metrics_path, metrics_parquet_path),
+                    (temp_quality_path, quality_parquet_path),
+                ]
+            )
             _, available_after = memory_status()
             _, python_peak_memory = tracemalloc.get_traced_memory()
 
             return {
                 "database_path": str(resolved_db),
                 "database_size_bytes": resolved_db.stat().st_size,
+                "session_metrics_path": str(metrics_parquet_path),
+                "session_metrics_size_bytes": metrics_export["file_size_bytes"],
+                "data_quality_path": str(quality_parquet_path),
+                "data_quality_size_bytes": quality_export["file_size_bytes"],
                 "raw_size_bytes": inputs["total_raw_bytes"],
                 "threads": threads,
                 "duckdb_memory_limit_mib": resources_before["duckdb_memory_limit_mib"],
@@ -765,10 +1155,17 @@ def run_build(
                 "normalization": normalization,
                 "sessions": sessions_summary,
                 "journeys": journeys_summary,
+                "aggregates": aggregates_summary,
+                "exports": {
+                    "session_metrics": metrics_export,
+                    "data_quality": quality_export,
+                },
             }
     finally:
         tracemalloc.stop()
         temp_db_path.unlink(missing_ok=True)
+        temp_metrics_path.unlink(missing_ok=True)
+        temp_quality_path.unlink(missing_ok=True)
         shutil.rmtree(spill_dir, ignore_errors=True)
 
 
@@ -843,6 +1240,7 @@ def main() -> None:
         f"session_events={sess_stats['sum_event_counts']}; "
         f"session_purchases={sess_stats['sum_purchase_counts']}"
     )
+    agg_stats = summary["aggregates"]["stats"]
     print(
         f"Journeys complete: viewed={journey_stats['viewed']}; "
         f"cart={journey_stats['cart']}; "
@@ -850,6 +1248,13 @@ def main() -> None:
         f"ordered_purchase={journey_stats['ordered_purchase']}; "
         f"converted_outside_ordered_path={journey_stats['converted_outside_ordered_path']}; "
         f"ordered_completion_rate={ord_rate_text}"
+    )
+    print(
+        f"Aggregates complete: records={agg_stats['record_count']}; "
+        f"sessions={agg_stats['sessions']}; "
+        f"converted_sessions={agg_stats['converted_sessions']}; "
+        f"session_metrics_bytes={summary['session_metrics_size_bytes']}; "
+        f"data_quality_bytes={summary['data_quality_size_bytes']}"
     )
     print(
         f"Resources: db_bytes={summary['database_size_bytes']}; "
