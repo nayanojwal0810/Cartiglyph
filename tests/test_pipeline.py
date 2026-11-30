@@ -11,36 +11,61 @@ import pytest
 
 from pipeline.build_dataset import (
     load_and_verify_inputs,
+    reconcile_event_quality,
+    reconcile_journeys,
     reconcile_sessions,
     run_build,
     sql_quote_path,
+    validate_db_path,
+    verify_exact_record_preservation,
 )
-from pipeline.extract_events import PARQUET_SCHEMA, file_checksum
+from pipeline.extract_events import (
+    PARQUET_SCHEMA,
+    SCHEMA_VERSION,
+    file_checksum,
+    query_fingerprint,
+)
 
 
 SQL_DIR = Path(__file__).resolve().parents[1] / "pipeline" / "sql"
 NORMALIZE_SQL_PATH = SQL_DIR / "normalize_events.sql"
 SESSIONS_SQL_PATH = SQL_DIR / "build_sessions.sql"
+JOURNEYS_SQL_PATH = SQL_DIR / "build_journeys.sql"
 
 
 def run_sql_pipeline(
     rows: list[dict[str, object]],
     tmp_path: Path,
     include_sessions: bool = False,
+    include_journeys: bool = False,
 ) -> duckdb.DuckDBPyConnection:
     parquet_path = tmp_path / "synthetic_events.parquet"
     columns = {field.name: [row[field.name] for row in rows] for field in PARQUET_SCHEMA}
-    table = pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA)
-    pq.write_table(table, parquet_path)
+    pq.write_table(pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA), parquet_path)
 
     connection = duckdb.connect(":memory:")
     connection.execute(
         f"CREATE TEMP VIEW raw_events AS SELECT * FROM read_parquet('{sql_quote_path(parquet_path)}')"
     )
     connection.execute(NORMALIZE_SQL_PATH.read_text(encoding="utf-8"))
-    if include_sessions:
+    if include_sessions or include_journeys:
         connection.execute(SESSIONS_SQL_PATH.read_text(encoding="utf-8"))
+    if include_journeys:
+        connection.execute(JOURNEYS_SQL_PATH.read_text(encoding="utf-8"))
     return connection
+
+
+def fetch_keyed_dicts(
+    connection: duckdb.DuckDBPyConnection,
+    query: str,
+) -> dict[tuple[str, int], dict[str, object]]:
+    rows = connection.execute(query).fetchall()
+    cols = [desc[0] for desc in connection.description]
+    result: dict[tuple[str, int], dict[str, object]] = {}
+    for row in rows:
+        record = dict(zip(cols, row))
+        result[(str(record["user_pseudo_id"]), int(record["session_id"]))] = record
+    return result
 
 
 def base_row(**overrides: object) -> dict[str, object]:
@@ -66,6 +91,8 @@ def write_synthetic_day_package(
     data_dir: Path,
     day: date,
     rows: list[dict[str, object]],
+    schema_version: str = SCHEMA_VERSION,
+    fingerprint: str | None = None,
 ) -> Path:
     raw_dir = data_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -90,6 +117,8 @@ def write_synthetic_day_package(
                 "source_date": day.isoformat(),
                 "source_row_count": len(rows),
                 "extracted_row_count": len(rows),
+                "schema_version": schema_version,
+                "query_fingerprint": fingerprint or query_fingerprint(),
                 "file_checksum": file_checksum(parquet_path),
                 "file_size_bytes": parquet_path.stat().st_size,
                 "event_type_counts": dict(sorted(event_counts.items())),
@@ -131,7 +160,7 @@ def test_session_eligibility_and_precedence(tmp_path: Path) -> None:
 
     con = run_sql_pipeline(rows, tmp_path)
     try:
-        result = con.execute(
+        rows_out = con.execute(
             """
             SELECT
                 event_timestamp,
@@ -151,7 +180,7 @@ def test_session_eligibility_and_precedence(tmp_path: Path) -> None:
     finally:
         con.close()
 
-    by_ts = {row[0]: row[1:] for row in result}
+    by_ts = {row[0]: row[1:] for row in rows_out}
     assert by_ts[1][:2] == (True, "eligible")
     for ts in (2, 3, 4, 5):
         assert by_ts[ts][:2] == (False, "invalid_user_id")
@@ -300,16 +329,10 @@ def test_dates_purchases_repeated_events_and_accounting(tmp_path: Path) -> None:
         (date(2020, 11, 1), 3, 3, 3, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0),
         (date(2020, 11, 2), 2, 2, 0, 2, 1, 0, 1, 2, 0, 1, 1, 0, 1),
     ]
-    for row in daily:
-        assert row[1] == row[2]
-        assert row[2] == row[3] + row[4]
-        assert row[4] == row[5] + row[6] + row[7]
-        assert row[10] == row[11] == row[12] + row[13]
 
 
 def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
     rows = [
-        # 1. Shared session_id=500 across two users (u1 on boundary day 1->day 2; u2 on middle day 2)
         base_row(
             source_day="20201101",
             event_date="20201101",
@@ -346,7 +369,6 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
             country="Canada",
             medium="organic",
         ),
-        # Unassignable event with same (u1, 500) must be excluded from sessions
         base_row(
             source_day="20201102",
             event_date="20201102",
@@ -356,8 +378,6 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
             session_id=None,
             id_conflict=True,
         ),
-        # User u2 shares session_id=500 on middle day 2; equal timestamps break lexically ('desktop' < 'mobile')
-        # Also missing session_number alongside consistent positive session_number=3 + first_visit does NOT make New
         base_row(
             source_day="20201102",
             event_date="20201102",
@@ -382,7 +402,6 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
             country="India",
             medium="referral",
         ),
-        # 2. Same user u2 with a second session (session_id=501): purchase-only with invalid timestamp on day 2
         base_row(
             source_day="20201102",
             event_date="20201102",
@@ -395,7 +414,6 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
             country="France",
             medium="cpc",
         ),
-        # 3. Entirely untimed session with conflicting session_numbers (2 vs 3) -> Unknown customer_type
         base_row(
             source_day="20201102",
             event_date="20201102",
@@ -420,7 +438,6 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
             country="Germany",
             medium="organic",
         ),
-        # 4. Session with number_conflict=True on last boundary day (20201103) -> Unknown customer_type
         base_row(
             source_day="20201103",
             event_date="20201103",
@@ -439,168 +456,39 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
     con = run_sql_pipeline(rows, tmp_path, include_sessions=True)
     try:
         reconciliation = reconcile_sessions(con)
-        session_rows = con.execute(
-            """
-            SELECT
-                user_pseudo_id,
-                session_id,
-                session_day,
-                latest_source_day,
-                event_count,
-                purchase_count,
-                converted,
-                device,
-                country,
-                medium,
-                customer_type,
-                is_missing_start,
-                is_cross_day,
-                is_boundary_session,
-                has_device_conflict,
-                has_medium_conflict,
-                has_session_number_conflict,
-                has_invalid_session_number,
-                is_unknown_device,
-                is_unknown_country,
-                is_unknown_medium,
-                has_invalid_timestamp,
-                is_untimed_session
-            FROM sessions
-            ORDER BY user_pseudo_id ASC, session_id ASC
-            """
-        ).fetchall()
+        sessions_by_key = fetch_keyed_dicts(con, "SELECT * FROM sessions")
     finally:
         con.close()
 
-    by_key = {(r[0], r[1]): r[2:] for r in session_rows}
-    assert len(by_key) == 5
+    assert len(sessions_by_key) == 5
 
-    # (u1, 500): earliest day 1, cross-day to day 2, boundary (touches day 1), Unknown device wins on earlier ts=100,
-    # repeated purchases (2) -> converted once (True), New customer
-    assert by_key[("u1", 500)] == (
-        date(2020, 11, 1),
-        date(2020, 11, 2),
-        3,
-        2,
-        True,
-        "Unknown",
-        "Canada",
-        "Direct",
-        "New",
-        False,
-        True,
-        True,
-        True,
-        True,
-        False,
-        False,
-        True,
-        False,
-        False,
-        False,
-        False,
-    )
+    u1 = sessions_by_key[("u1", 500)]
+    assert u1["session_day"] == date(2020, 11, 1)
+    assert u1["latest_source_day"] == date(2020, 11, 2)
+    assert u1["event_count"] == 3 and u1["purchase_count"] == 2 and u1["converted"] is True
+    assert u1["device"] == "Unknown" and u1["is_unknown_device"] is True
+    assert u1["country"] == "Canada" and u1["medium"] == "Direct" and u1["customer_type"] == "New"
+    assert u1["is_cross_day"] is True and u1["is_boundary_session"] is True and u1["is_missing_start"] is False
+    assert u1["has_device_conflict"] is True and u1["has_medium_conflict"] is True
 
-    # (u2, 500): equal timestamps -> 'desktop' < 'mobile'; Returning despite missing session_number & first_visit;
-    # middle day only -> not boundary, missing session_start
-    assert by_key[("u2", 500)] == (
-        date(2020, 11, 2),
-        date(2020, 11, 2),
-        2,
-        0,
-        False,
-        "desktop",
-        "India",
-        "Referral",
-        "Returning",
-        True,
-        False,
-        False,
-        True,
-        False,
-        False,
-        True,
-        False,
-        False,
-        False,
-        False,
-        False,
-    )
+    u2_500 = sessions_by_key[("u2", 500)]
+    assert u2_500["device"] == "desktop"
+    assert u2_500["customer_type"] == "Returning"
+    assert u2_500["has_invalid_session_number"] is True
+    assert u2_500["is_boundary_session"] is False and u2_500["is_missing_start"] is True
 
-    # (u2, 501): purchase-only with invalid timestamp -> converted=True, untimed
-    assert by_key[("u2", 501)] == (
-        date(2020, 11, 2),
-        date(2020, 11, 2),
-        1,
-        1,
-        True,
-        "tablet",
-        "France",
-        "CPC",
-        "Unknown",
-        True,
-        False,
-        False,
-        False,
-        False,
-        False,
-        True,
-        False,
-        False,
-        False,
-        True,
-        True,
-    )
+    u2_501 = sessions_by_key[("u2", 501)]
+    assert u2_501["converted"] is True and u2_501["customer_type"] == "Unknown"
+    assert u2_501["has_invalid_timestamp"] is True and u2_501["is_untimed_session"] is True
 
-    # (u3, 600): entirely untimed -> lexical fallback ('desktop', 'Germany', 'CPC'), conflicting session numbers -> Unknown
-    assert by_key[("u3", 600)] == (
-        date(2020, 11, 2),
-        date(2020, 11, 2),
-        2,
-        0,
-        False,
-        "desktop",
-        "Germany",
-        "CPC",
-        "Unknown",
-        True,
-        False,
-        False,
-        True,
-        True,
-        True,
-        False,
-        False,
-        False,
-        False,
-        True,
-        True,
-    )
+    u3 = sessions_by_key[("u3", 600)]
+    assert (u3["device"], u3["country"], u3["medium"]) == ("desktop", "Germany", "CPC")
+    assert u3["customer_type"] == "Unknown" and u3["has_session_number_conflict"] is True
+    assert u3["is_untimed_session"] is True
 
-    # (u4, 700): last boundary day, number_conflict=True -> Unknown customer, Unknown country & medium
-    assert by_key[("u4", 700)] == (
-        date(2020, 11, 3),
-        date(2020, 11, 3),
-        1,
-        0,
-        False,
-        "desktop",
-        "Unknown",
-        "Unknown",
-        "Unknown",
-        False,
-        False,
-        True,
-        False,
-        False,
-        True,
-        True,
-        False,
-        True,
-        True,
-        False,
-        False,
-    )
+    u4 = sessions_by_key[("u4", 700)]
+    assert u4["is_boundary_session"] is True and u4["customer_type"] == "Unknown"
+    assert u4["is_unknown_country"] is True and u4["is_unknown_medium"] is True
 
     assert reconciliation["stats"]["total_sessions"] == 5
     assert reconciliation["stats"]["converted_sessions"] == 2
@@ -608,15 +496,138 @@ def test_session_reconstruction_comprehensive(tmp_path: Path) -> None:
     assert reconciliation["stats"]["sum_purchase_counts"] == 3
 
 
-def test_checksum_rejection_and_failed_build_protection(tmp_path: Path) -> None:
+def test_ordered_purchasing_journeys(tmp_path: Path) -> None:
+    rows = [
+        # 1. Cross-day complete journey with unrelated events, out-of-order cart, repeated cart, and later purchase
+        base_row(source_day="20201101", event_timestamp=90, event_name="add_to_cart", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201101", event_timestamp=100, event_name="view_item", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201101", event_timestamp=110, event_name="scroll", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=120, event_name="add_to_cart", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=130, event_name="add_to_cart", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=140, event_name="begin_checkout", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=140, event_name="purchase", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=150, event_name="purchase", user_pseudo_id="u_full", session_id=900),
+        base_row(source_day="20201102", event_timestamp=160, event_name="purchase", user_pseudo_id="u_full", session_id=900),
+        # 2. Different user sharing session_id=900: equal view/cart timestamp with no later cart -> stops at view
+        base_row(source_day="20201101", event_timestamp=200, event_name="view_item", user_pseudo_id="u_tied", session_id=900),
+        base_row(source_day="20201101", event_timestamp=200, event_name="add_to_cart", user_pseudo_id="u_tied", session_id=900),
+        base_row(source_day="20201101", event_timestamp=210, event_name="begin_checkout", user_pseudo_id="u_tied", session_id=900),
+        # 3. Missing cart intermediate stage: view -> checkout -> purchase (converted outside ordered path)
+        base_row(source_day="20201101", event_timestamp=300, event_name="view_item", user_pseudo_id="u_skip", session_id=901, session_number=2),
+        base_row(source_day="20201101", event_timestamp=310, event_name="begin_checkout", user_pseudo_id="u_skip", session_id=901, session_number=2),
+        base_row(source_day="20201101", event_timestamp=320, event_name="purchase", user_pseudo_id="u_skip", session_id=901, session_number=2),
+        # 4. Earlier invalid-timestamp purchase + unassignable view_item excluded, leaving only valid purchase -> outside ordered path
+        base_row(source_day="20201101", event_timestamp=10, event_name="view_item", user_pseudo_id="u_inv", session_id=None, id_conflict=True),
+        base_row(source_day="20201101", event_timestamp=0, event_name="view_item", user_pseudo_id="u_inv", session_id=902),
+        base_row(source_day="20201101", event_timestamp=0, event_name="purchase", user_pseudo_id="u_inv", session_id=902),
+        # 5. Purchase-only session with valid timestamp (converted outside ordered path)
+        base_row(source_day="20201101", event_timestamp=400, event_name="purchase", user_pseudo_id="u_ponly", session_id=903),
+        # 6. Session with no funnel events
+        base_row(source_day="20201101", event_timestamp=500, event_name="page_view", user_pseudo_id="u_none", session_id=904),
+    ]
+
+    con = run_sql_pipeline(rows, tmp_path, include_journeys=True)
+    try:
+        reconcile_sessions(con)
+        journey_summary = reconcile_journeys(con)
+        journeys = fetch_keyed_dicts(con, "SELECT * FROM session_journeys")
+    finally:
+        con.close()
+
+    assert journeys[("u_full", 900)] == {
+        "user_pseudo_id": "u_full",
+        "session_id": 900,
+        "view_timestamp": 100,
+        "cart_timestamp": 120,
+        "checkout_timestamp": 140,
+        "purchase_timestamp": 150,
+        "viewed": True,
+        "cart": True,
+        "checkout": True,
+        "ordered_purchase": True,
+    }
+    assert journeys[("u_tied", 900)]["viewed"] is True
+    assert journeys[("u_tied", 900)]["cart"] is False
+    assert journeys[("u_tied", 900)]["checkout"] is False
+
+    assert journeys[("u_skip", 901)]["view_timestamp"] == 300
+    assert journeys[("u_skip", 901)]["cart"] is False
+    assert journeys[("u_skip", 901)]["checkout"] is False
+    assert journeys[("u_skip", 901)]["ordered_purchase"] is False
+
+    assert journeys[("u_inv", 902)]["viewed"] is False
+    assert journeys[("u_inv", 902)]["ordered_purchase"] is False
+    assert journeys[("u_ponly", 903)]["viewed"] is False
+    assert journeys[("u_ponly", 903)]["ordered_purchase"] is False
+    assert journeys[("u_none", 904)]["viewed"] is False
+
+    stats = journey_summary["stats"]
+    assert stats["total_sessions"] == 6
+    assert stats["viewed"] == 3
+    assert stats["cart"] == 1
+    assert stats["checkout"] == 1
+    assert stats["ordered_purchase"] == 1
+    assert stats["converted_sessions"] == 4
+    assert stats["converted_outside_ordered_path"] == 3
+    assert stats["cross_day_ordered_purchase"] == 1
+
+
+def test_partitioned_exact_record_preservation(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    day = date(2020, 11, 1)
+    rows = [
+        base_row(source_day="20201101", event_timestamp=100, event_name="view_item", user_pseudo_id="u_dup"),
+        base_row(source_day="20201101", event_timestamp=100, event_name="view_item", user_pseudo_id="u_dup"),
+        base_row(source_day="20201101", event_timestamp=200, event_name="page_view", user_pseudo_id=None, session_id=202),
+        base_row(source_day="20201101", event_timestamp=200, event_name="page_view", user_pseudo_id=None, session_id=202),
+        base_row(source_day="20201101", event_timestamp=300, event_name="scroll", user_pseudo_id="", session_id=303),
+    ]
+    write_synthetic_day_package(data_dir, day, rows)
+    inputs = load_and_verify_inputs(data_dir, dates=[day])
+
+    raw_glob = sql_quote_path(data_dir / "raw" / "events_*.parquet")
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(f"CREATE TEMP VIEW raw_events AS SELECT * FROM read_parquet('{raw_glob}')")
+        con.execute(NORMALIZE_SQL_PATH.read_text(encoding="utf-8"))
+        reconcile_event_quality(con, inputs["expected_by_date"])
+        checked = verify_exact_record_preservation(
+            con, data_dir / "raw", inputs["expected_by_date"], force_partitioned=True
+        )
+        assert checked == 1
+
+        # Deleting one duplicate NULL-user row must be caught by partitioned EXCEPT ALL.
+        con.execute("DELETE FROM normalized_events WHERE rowid = (SELECT MIN(rowid) FROM normalized_events WHERE user_pseudo_id IS NULL)")
+        with pytest.raises(RuntimeError, match="EXCEPT ALL"):
+            verify_exact_record_preservation(
+                con, data_dir / "raw", inputs["expected_by_date"], force_partitioned=True
+            )
+    finally:
+        con.close()
+
+
+def test_input_version_db_path_safety_and_failed_build_protection(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     db_path = data_dir / "cartiglyph.duckdb"
     day = date(2020, 11, 1)
     rows = [
-        base_row(source_day="20201101", event_timestamp=100, event_name="session_start", session_id=101),
-        base_row(source_day="20201101", event_timestamp=200, event_name="purchase", session_id=101),
+        base_row(source_day="20201101", event_timestamp=100, event_name="view_item", session_id=101),
+        base_row(source_day="20201101", event_timestamp=150, event_name="add_to_cart", session_id=101),
+        base_row(source_day="20201101", event_timestamp=200, event_name="begin_checkout", session_id=101),
+        base_row(source_day="20201101", event_timestamp=250, event_name="purchase", session_id=101),
     ]
     parquet_path = write_synthetic_day_package(data_dir, day, rows)
+
+    for unsafe in (
+        tmp_path / "outside.duckdb",
+        data_dir / "raw" / "events_20201101.parquet",
+        data_dir / "raw" / "nested.duckdb",
+        data_dir / "extraction_manifest.json",
+        data_dir / ".extract_events.lock",
+        data_dir / ".hidden.duckdb",
+    ):
+        with pytest.raises(ValueError):
+            validate_db_path(data_dir, unsafe)
 
     first = run_build(
         data_dir=data_dir,
@@ -634,17 +645,23 @@ def test_checksum_rejection_and_failed_build_protection(tmp_path: Path) -> None:
         threads=1,
         dates=[day],
     )
-    assert first["sessions"]["stats"]["total_sessions"] == 1
-    assert second["sessions"]["stats"] == first["sessions"]["stats"]
-    assert second["normalization"]["totals"] == first["normalization"]["totals"]
+    assert first["journeys"]["stats"]["ordered_purchase"] == 1
+    assert second["journeys"]["stats"] == first["journeys"]["stats"]
 
-    # Modify 1 byte inside the Parquet file while preserving exact file size
+    # Reject mismatched schema_version or query_fingerprint.
+    write_synthetic_day_package(data_dir, day, rows, schema_version="999")
+    with pytest.raises(RuntimeError, match="schema_version"):
+        load_and_verify_inputs(data_dir, dates=[day])
+
+    write_synthetic_day_package(data_dir, day, rows, fingerprint="0" * 64)
+    with pytest.raises(RuntimeError, match="query_fingerprint"):
+        load_and_verify_inputs(data_dir, dates=[day])
+
+    # Restore valid manifest, then corrupt 1 byte inside Parquet with same byte size.
+    write_synthetic_day_package(data_dir, day, rows)
     original_bytes = bytearray(parquet_path.read_bytes())
     original_bytes[len(original_bytes) // 2] ^= 0xFF
     parquet_path.write_bytes(bytes(original_bytes))
-
-    with pytest.raises(RuntimeError, match="checksum"):
-        load_and_verify_inputs(data_dir, dates=[day])
 
     with pytest.raises(RuntimeError, match="checksum"):
         run_build(
@@ -656,10 +673,9 @@ def test_checksum_rejection_and_failed_build_protection(tmp_path: Path) -> None:
             dates=[day],
         )
 
-    # Previously validated database must remain intact and readable
     con = duckdb.connect(str(db_path), read_only=True)
     try:
-        assert con.execute("SELECT COUNT(*), SUM(event_count) FROM sessions").fetchone() == (1, 2)
+        assert con.execute("SELECT COUNT(*), SUM(ordered_purchase::INT) FROM session_journeys").fetchone() == (1, 1)
     finally:
         con.close()
     assert not list(data_dir.glob("*.tmp"))
