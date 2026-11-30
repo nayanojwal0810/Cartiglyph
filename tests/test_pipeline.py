@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pipeline.build_dataset import (
+    _publish_staged_outputs,
     load_and_verify_inputs,
     reconcile_aggregates,
     reconcile_event_quality,
@@ -875,3 +877,75 @@ def test_analytical_aggregation_and_combined_filters(tmp_path: Path) -> None:
             reconcile_aggregates(con, [date(2020, 11, 1), date(2020, 11, 2)])
     finally:
         con.close()
+
+
+def test_publish_staged_outputs_rollback_on_mid_swap_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    # Case 1: Existing validated outputs + one brand-new output; fail on replacing the 2nd file.
+    old_db = data_dir / "cartiglyph.duckdb"
+    old_metrics = data_dir / "session_metrics.parquet"
+    new_quality = data_dir / "data_quality.parquet"
+
+    old_db.write_bytes(b"validated-db-v1")
+    old_metrics.write_bytes(b"validated-metrics-v1")
+
+    tmp_db = data_dir / ".cartiglyph.duckdb.tmp"
+    tmp_metrics = data_dir / ".session_metrics.parquet.tmp"
+    tmp_quality = data_dir / ".data_quality.parquet.tmp"
+    tmp_db.write_bytes(b"new-db-v2")
+    tmp_metrics.write_bytes(b"new-metrics-v2")
+    tmp_quality.write_bytes(b"new-quality-v2")
+
+    real_replace = os.replace
+
+    def flaky_replace(src: Path | str, dst: Path | str) -> None:
+        if Path(src) == tmp_metrics and Path(dst) == old_metrics:
+            raise OSError("simulated replacement failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("pipeline.build_dataset.os.replace", flaky_replace)
+
+    with pytest.raises(OSError, match="simulated replacement failure"):
+        _publish_staged_outputs(
+            [
+                (tmp_db, old_db),
+                (tmp_metrics, old_metrics),
+                (tmp_quality, new_quality),
+            ]
+        )
+
+    assert old_db.read_bytes() == b"validated-db-v1"
+    assert old_metrics.read_bytes() == b"validated-metrics-v1"
+    assert not new_quality.exists()
+    assert not list(data_dir.glob("*.bak.*"))
+
+    # Case 2: Newly introduced first file (did not exist previously) must be removed on later failure.
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_db = fresh_dir / "cartiglyph.duckdb"
+    existing_metrics = fresh_dir / "session_metrics.parquet"
+    existing_metrics.write_bytes(b"metrics-v1")
+
+    t_db = fresh_dir / ".db.tmp"
+    t_met = fresh_dir / ".met.tmp"
+    t_db.write_bytes(b"db-v2")
+    t_met.write_bytes(b"met-v2")
+
+    def flaky_replace_2(src: Path | str, dst: Path | str) -> None:
+        if Path(src) == t_met and Path(dst) == existing_metrics:
+            raise OSError("simulated second replacement failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("pipeline.build_dataset.os.replace", flaky_replace_2)
+
+    with pytest.raises(OSError, match="simulated second replacement failure"):
+        _publish_staged_outputs([(t_db, fresh_db), (t_met, existing_metrics)])
+
+    assert not fresh_db.exists()
+    assert existing_metrics.read_bytes() == b"metrics-v1"
+    assert not list(fresh_dir.glob("*.bak.*"))
